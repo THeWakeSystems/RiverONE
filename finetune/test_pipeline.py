@@ -1,34 +1,16 @@
 #!/usr/bin/env python3
 """Quick test of full PV-tuning pipeline on AQLM-32L-AttnMix_miniViT"""
-import torch, sys, gc, json
+import gc
+import json
+import sys
 from collections import defaultdict
-from safetensors.torch import load_file
 from pathlib import Path
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "engine"))
-from src.utils import _dequantize_weight
-from transformers import AutoModel
 
-import os
-try:
-    torch.backends.cuda.matmul.allow_tf32 = True
-except (AttributeError, RuntimeError):
-    pass  # C500 等平台不支持 TF32
+import torch
 
-model_dir = Path("/home/lxy/AQLM-32L-AttnMix_miniViT")
-print("Loading model on CPU...")
-model = AutoModel.from_pretrained(str(model_dir), trust_remote_code=True, torch_dtype=torch.bfloat16, device_map="cpu", low_cpu_mem_usage=True)
-gc.collect()
-print(f"Model loaded. Params: {sum(p.numel() for p in model.parameters()):,}")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engine"))
+from src.utils import _dequantize_weight  # noqa: E402
 
-with (model_dir / "model.safetensors.index.json").open() as f:
-    weight_map = json.load(f)["weight_map"]
-groups = defaultdict(dict)
-for key in weight_map:
-    if key.endswith(".codebooks"): groups[key[:-len(".codebooks")]]["codebooks"] = key
-    elif key.endswith(".codes"): groups[key[:-len(".codes")]]["codes"] = key
-    elif key.endswith(".scales"): groups[key[:-len(".scales")]]["scales"] = key
-valid = {b: i for b, i in groups.items() if {"codebooks","codes","scales"} <= set(i)}
-print(f"Found {len(valid)} quantized groups, using first 4")
 
 def _module_get(root, parts):
     cur = root
@@ -47,7 +29,6 @@ def _module_set(root, parts, module):
     else:
         setattr(parent, leaf, module)
 
-shard = load_file(str(model_dir / "model.safetensors"), device="cpu")
 
 class TrainableAQLMLinear(torch.nn.Module):
     def __init__(self, codebooks, codes, scales, bias, master_dtype, buffer_dtype, use_proxy):
@@ -87,42 +68,73 @@ class TrainableAQLMLinear(torch.nn.Module):
         bias = self.bias.to(dtype=input.dtype, device=input.device) if self.bias is not None else None
         return torch.nn.functional.linear(input, weight, bias)
 
-replaced = []
-for base in sorted(valid)[:4]:
-    info = valid[base]
-    parts = base.split(".")
-    bias_key = f"{base}.bias"
-    bias = shard[bias_key] if bias_key in shard else None
-    new_mod = TrainableAQLMLinear(
-        codebooks=shard[info["codebooks"]],
-        codes=shard[info["codes"]],
-        scales=shard[info["scales"]],
-        bias=bias,
-        master_dtype=torch.float32,
-        buffer_dtype=torch.bfloat16,
-        use_proxy=True,
-    )
-    _module_set(model, parts, new_mod)
-    replaced.append(base)
-    print(f"  Replaced: {base}")
 
-gc.collect()
-print(f"Replaced {len(replaced)} layers. Moving to GPU...")
-model.to("cuda:0")
-model.train()
+def main():
+    from safetensors.torch import load_file
+    from transformers import AutoModel
 
-print("Testing forward+backward...")
-input_ids = torch.randint(0, 1000, (1, 64), device="cuda")
-mask = torch.ones(1, 64, device="cuda")
-labels = torch.randint(0, 1000, (1, 64), device="cuda")
-labels[:, :10] = -100
-pixels = torch.randn(1, 3, 448, 448, dtype=torch.bfloat16, device="cuda")
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = True
+    except (AttributeError, RuntimeError):
+        pass  # C500 等平台不支持 TF32
 
-out = model(input_ids=input_ids, attention_mask=mask, pixel_values=pixels, labels=labels)
-loss = out.loss
-print(f"Loss: {loss.item():.4f}")
+    model_dir = Path("/home/lxy/AQLM-32L-AttnMix_miniViT")
+    print("Loading model on CPU...")
+    model = AutoModel.from_pretrained(str(model_dir), trust_remote_code=True, torch_dtype=torch.bfloat16, device_map="cpu", low_cpu_mem_usage=True)
+    gc.collect()
+    print(f"Model loaded. Params: {sum(p.numel() for p in model.parameters()):,}")
 
-loss.backward()
-print("Backward OK!")
-print(f"GPU mem: {torch.cuda.memory_allocated(0)/1e9:.2f} GB allocated")
-print("SUCCESS - full pipeline works!")
+    with (model_dir / "model.safetensors.index.json").open() as f:
+        weight_map = json.load(f)["weight_map"]
+    groups = defaultdict(dict)
+    for key in weight_map:
+        if key.endswith(".codebooks"): groups[key[:-len(".codebooks")]]["codebooks"] = key
+        elif key.endswith(".codes"): groups[key[:-len(".codes")]]["codes"] = key
+        elif key.endswith(".scales"): groups[key[:-len(".scales")]]["scales"] = key
+    valid = {b: i for b, i in groups.items() if {"codebooks","codes","scales"} <= set(i)}
+    print(f"Found {len(valid)} quantized groups, using first 4")
+
+    shard = load_file(str(model_dir / "model.safetensors"), device="cpu")
+    replaced = []
+    for base in sorted(valid)[:4]:
+        info = valid[base]
+        parts = base.split(".")
+        bias_key = f"{base}.bias"
+        bias = shard[bias_key] if bias_key in shard else None
+        new_mod = TrainableAQLMLinear(
+            codebooks=shard[info["codebooks"]],
+            codes=shard[info["codes"]],
+            scales=shard[info["scales"]],
+            bias=bias,
+            master_dtype=torch.float32,
+            buffer_dtype=torch.bfloat16,
+            use_proxy=True,
+        )
+        _module_set(model, parts, new_mod)
+        replaced.append(base)
+        print(f"  Replaced: {base}")
+
+    gc.collect()
+    print(f"Replaced {len(replaced)} layers. Moving to GPU...")
+    model.to("cuda:0")
+    model.train()
+
+    print("Testing forward+backward...")
+    input_ids = torch.randint(0, 1000, (1, 64), device="cuda")
+    mask = torch.ones(1, 64, device="cuda")
+    labels = torch.randint(0, 1000, (1, 64), device="cuda")
+    labels[:, :10] = -100
+    pixels = torch.randn(1, 3, 448, 448, dtype=torch.bfloat16, device="cuda")
+
+    out = model(input_ids=input_ids, attention_mask=mask, pixel_values=pixels, labels=labels)
+    loss = out.loss
+    print(f"Loss: {loss.item():.4f}")
+
+    loss.backward()
+    print("Backward OK!")
+    print(f"GPU mem: {torch.cuda.memory_allocated(0)/1e9:.2f} GB allocated")
+    print("SUCCESS - full pipeline works!")
+
+
+if __name__ == "__main__":
+    main()
