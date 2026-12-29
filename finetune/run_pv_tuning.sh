@@ -9,25 +9,29 @@ DATA_DIR="${DATA_DIR:-${PV_DIR}/QcalEval}"
 OUTPUT_DIR="${OUTPUT_DIR:-${PV_DIR}/outputs_v2/pv_tuned_qcaleval}"
 DEVICE="${DEVICE:-cuda:0}"
 
-ARGS=()
+DATA_ARGS=(--data_dir "${DATA_DIR}")
 if [[ "${ALLOW_MISSING_IMAGES:-0}" == "1" ]]; then
-  ARGS+=(--allow_missing_images)
-fi
-if [[ "${UPDATE_NON_QUANTIZED:-0}" == "1" ]]; then
-  ARGS+=(--update_non_quantized_parameters)
-fi
-if [[ "${GRADIENT_CHECKPOINTING:-1}" == "1" ]]; then
-  ARGS+=(--gradient_checkpointing)
+  DATA_ARGS+=(--allow_missing_images)
 fi
 
-python3 "${PV_DIR}/validate_qcaleval.py" \
-  --data_dir "${DATA_DIR}" \
-  "${ARGS[@]/--update_non_quantized_parameters/}" \
-  "${ARGS[@]/--gradient_checkpointing/}"
+python3 "${PV_DIR}/validate_qcaleval.py" "${DATA_ARGS[@]}"
+
+TRAIN_ARGS=("${DATA_ARGS[@]}")
+if [[ "${UPDATE_NON_QUANTIZED:-0}" == "1" ]]; then
+  TRAIN_ARGS+=(--update_non_quantized_parameters)
+fi
+if [[ "${GRADIENT_CHECKPOINTING:-1}" == "1" ]]; then
+  TRAIN_ARGS+=(--gradient_checkpointing)
+fi
+if [[ -n "${DRY_RUN_STEPS:-}" ]]; then
+  TRAIN_ARGS+=(--dry_run_steps "${DRY_RUN_STEPS}")
+fi
+if [[ -n "${MAX_QUANTIZED_LAYERS:-}" ]]; then
+  TRAIN_ARGS+=(--max_quantized_layers "${MAX_QUANTIZED_LAYERS}")
+fi
 
 python3 "${PV_DIR}/train_pv_tuning.py" \
   --model_dir "${MODEL_DIR}" \
-  --data_dir "${DATA_DIR}" \
   --output_dir "${OUTPUT_DIR}" \
   --device "${DEVICE}" \
   --epochs "${EPOCHS:-1}" \
@@ -40,4 +44,4 @@ python3 "${PV_DIR}/train_pv_tuning.py" \
   --beam_size "${BEAM_SIZE:-1}" \
   --log_every_steps "${LOG_EVERY_STEPS:-1}" \
   --save_every_steps "${SAVE_EVERY_STEPS:-0}" \
-  "${ARGS[@]}"
+  "${TRAIN_ARGS[@]}"
